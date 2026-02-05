@@ -1,0 +1,16 @@
+{
+  "session_id": "2026-01-20_03-31-09_6427b4",
+  "started_at": 1768879869.76565,
+  "meta": {
+    "mode": "live_av",
+    "window_seconds": 10.0,
+    "hop_seconds": 5.0,
+    "whisper_model": "tiny",
+    "device": "cpu",
+    "compute_asr": true,
+    "consent": false
+  },
+  "platform": {
+    "os": "nt"
+  }
+}
