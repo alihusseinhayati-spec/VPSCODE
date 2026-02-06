@@ -11,6 +11,8 @@ import numpy as np
 import threading
 from streamlit_autorefresh import st_autorefresh
 from employment_ai_traits.asr_fw import FasterWhisperASR
+import streamlit as st
+import hashlib
 
 
 from employment_ai_traits.live_rolling import LiveRollingAnalyzer, RollingConfig
@@ -26,6 +28,34 @@ st.set_page_config(page_title="Interview Signals (Audio + Face)", layout="wide")
 # LLM helpers (cache + warmup)
 # ----------------------------
 import html
+# ----------------------------
+# Simple auth
+# ----------------------------
+def check_password():
+    if "authenticated" not in st.session_state:
+        st.session_state.authenticated = False
+
+    if st.session_state.authenticated:
+        return True
+
+    st.title("🔐 Secure Interview App")
+
+    password = st.text_input("Password", type="password")
+
+    # CHANGE THIS PASSWORD
+    PASSWORD_HASH = hashlib.sha256("interview2026".encode()).hexdigest()
+
+    if st.button("Login"):
+        if hashlib.sha256(password.encode()).hexdigest() == PASSWORD_HASH:
+            st.session_state.authenticated = True
+            st.success("Access granted")
+            st.rerun()
+        else:
+            st.error("Wrong password")
+
+    st.stop()
+    
+check_password()
 
 def render_badges(labels):
     if not labels:
