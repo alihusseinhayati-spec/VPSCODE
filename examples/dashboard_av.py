@@ -5,11 +5,12 @@ import subprocess
 import pandas as pd
 import streamlit as st
 from collections import deque
-from streamlit_webrtc import webrtc_streamer, WebRtcMode, VideoProcessorBase
+from streamlit_webrtc import webrtc_streamer, WebRtcMode, VideoProcessorBase, AudioProcessorBase
 import av
 import numpy as np
 import threading
 from streamlit_autorefresh import st_autorefresh
+from employment_ai_traits.asr_fw import FasterWhisperASR
 
 
 from employment_ai_traits.live_rolling import LiveRollingAnalyzer, RollingConfig
@@ -53,24 +54,77 @@ def warmup_llm():
 
 warmup_llm()
 
+
+from streamlit_webrtc import RTCConfiguration
+
+RTC_CONFIGURATION = RTCConfiguration(
+    {
+        "iceServers": [
+            {"urls": ["stun:stun.l.google.com:19302"]},
+            # TURN is strongly recommended for real-world networks:
+            # {"urls": ["turn:turn.ai-interview.uk:3478"], "username": "user", "credential": "pass"},
+        ]
+    }
+)
+
+
 #----------------------------
 # Fvideo class
 #----------------------------
-class UserCamProcessor(VideoProcessorBase):
+class UserCamProcessor:
     def __init__(self):
         self._lock = threading.Lock()
-        self.latest_bgr = None
+        self._latest = None
 
-    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+    def recv(self, frame):
         img = frame.to_ndarray(format="bgr24")
         with self._lock:
-            self.latest_bgr = img
-        return frame  # return unmodified (or annotate)
-    
+            self._latest = img
+        return frame
+
     def get_latest(self):
         with self._lock:
-            return None if self.latest_bgr is None else self.latest_bgr.copy()
+            return None if self._latest is None else self._latest.copy()
 
+
+class MicAudioProcessor:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._chunks = deque(maxlen=3000)  # buffers short audio frames
+        self._sr = None
+
+    def recv(self, frame):
+        x = frame.to_ndarray()  # usually int16 or float
+        # normalize to shape (samples, channels)
+        if x.ndim == 2 and x.shape[0] in (1, 2) and x.shape[1] > x.shape[0]:
+            x = x.T
+
+        with self._lock:
+            self._sr = frame.sample_rate
+            self._chunks.append(x.copy())
+        return frame
+
+    def pop_audio(self):
+        """Return mono float32 audio + sample_rate, or (None, None) if empty."""
+        with self._lock:
+            sr = self._sr
+            if sr is None or len(self._chunks) == 0:
+                return None, None
+            x = np.concatenate(list(self._chunks), axis=0)
+            self._chunks.clear()
+
+        # mono
+        if x.ndim == 2 and x.shape[1] > 1:
+            x = x.mean(axis=1)
+        elif x.ndim == 2:
+            x = x[:, 0]
+
+        x = x.astype(np.float32)
+        # scale if int16-ish
+        if np.max(np.abs(x)) > 1.5:
+            x = x / 32768.0
+        return x, sr
+    
 #----------------------------
 #FFprobee
 #----------------------------
@@ -90,6 +144,59 @@ def video_has_audio(path: str) -> bool:
     data = json.loads(res.stdout or "{}")
     return bool(data.get("streams"))
 
+
+#----------------------------
+# ASR Whisper 
+#---------------------------
+from scipy.signal import resample_poly
+
+def start_asr_thread(audio_proc, poll_s: float, whisper_model: str, device: str):
+    if st.session_state.asr_thread_started:
+        return
+
+    # Create ASR once
+    if "live_asr" not in st.session_state:
+        st.session_state.live_asr = FasterWhisperASR(model_size=whisper_model, device=device)
+
+    st.session_state.asr_thread_started = True
+
+    def worker():
+        rolling = np.zeros(0, dtype=np.float32)
+        target_sr = 16000
+
+        while not st.session_state.stop_event.is_set():
+            # Pause affects transcript too
+            if st.session_state.paused:
+                time.sleep(0.1)
+                continue
+
+            chunk, sr = audio_proc.pop_seconds(seconds=poll_s)
+            if chunk is None or sr is None:
+                time.sleep(0.05)
+                continue
+
+            if sr != target_sr:
+                chunk = resample_poly(chunk, target_sr, sr)
+
+            rolling = np.concatenate([rolling, chunk])
+            # Keep last ~6–10 seconds context
+            max_len = target_sr * 8
+            if rolling.size > max_len:
+                rolling = rolling[-max_len:]
+
+            try:
+                text = st.session_state.live_asr.transcribe_array(rolling, sr=target_sr)
+                if text:
+                    st.session_state.live_transcript.append(text)
+            except Exception as e:
+                st.session_state.live_transcript.append(f"[ASR error] {e}")
+
+            time.sleep(poll_s)
+
+        # thread ends when stop_event set
+        st.session_state.asr_thread_started = False
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 # ----------------------------
@@ -118,8 +225,21 @@ def indicators_to_markdown(indicators):
 # ----------------------------
 # Session state
 # ----------------------------
+from collections import deque
+import threading
+
+# ---- init only (NO buttons here) ----
 if "running" not in st.session_state:
     st.session_state.running = False
+
+if "analysis_running" not in st.session_state:
+    st.session_state.analysis_running = False
+
+if "paused" not in st.session_state:
+    st.session_state.paused = False
+
+if "stop_event" not in st.session_state:
+    st.session_state.stop_event = threading.Event()
 
 if "timeline" not in st.session_state:
     st.session_state.timeline = deque(maxlen=12)
@@ -139,27 +259,13 @@ if "last_audio" not in st.session_state:
 if "final_report_md" not in st.session_state:
     st.session_state.final_report_md = ""
 
-# This flag means: user requested a report (pressed Stop)
 if "report_requested" not in st.session_state:
     st.session_state.report_requested = False
 
-# This flag means: report already generated for current run
 if "report_generated" not in st.session_state:
     st.session_state.report_generated = False
- ########
-if "analysis_running" not in st.session_state: 
 
-    st.session_state.analysis_running = False  # controls transcript/TTS loop 
 
-if "stop_event" not in st.session_state: 
-
-    import threading 
-
-    st.session_state.stop_event = threading.Event() 
-
-if "paused" not in st.session_state: 
-
-    st.session_state.paused = False 
 # ----------------------------
 # Page header
 # ----------------------------
@@ -173,7 +279,9 @@ with st.sidebar:
     mode = st.radio("Mode", ["Live (Webcam + Mic)", "Video file (MP4)"], index=0)
 
     window_seconds = st.slider("Window (seconds)", 1, 20, 10)
-    hop_seconds = st.slider("Update every (seconds)", 1, 10, 5)
+
+    # Allow 0.5s for live
+    hop_seconds = st.slider("Update every (seconds)", 0.5, 10.0, 1.0, step=0.5)
 
     whisper_model = st.selectbox("Whisper model", ["tiny", "base", "small"], index=0)
     device = st.selectbox("Device", ["cpu"], index=0)
@@ -181,47 +289,56 @@ with st.sidebar:
 
     st.divider()
 
+    uploaded = None
     if mode == "Video file (MP4)":
         uploaded = st.file_uploader("Upload MP4", type=["mp4", "mov", "mkv"])
-    else:
-        uploaded = None
 
-    if "paused" not in st.session_state: st.session_state.paused = False 
+    col1, col2, col3 = st.columns(3)
 
-    col1, col2, col3 = st.columns(3) 
-
-    #START 
-
-    if col1.button("▶ Start", width="stretch"):
+    # START
+    if col1.button("▶ Start", use_container_width=True):
         st.session_state.running = True
         st.session_state.analysis_running = True
         st.session_state.stop_event.clear()
-        st.session_state.paused = False # always unpause on start 
-        # reset run state 
-        st.session_state.timeline.clear() 
-        st.session_state.watchdog_labels = [] 
-        st.session_state.last_watchdog_t = 0.0 
-        st.session_state.last_face = {"has_face": False} 
-        st.session_state.last_audio = {} 
-        st.session_state.final_report_md = "" 
-        
-        st.session_state.report_requested = False 
-        st.session_state.report_generated = False 
-    
+        st.session_state.paused = False
 
-    #PAUSE / RESUME (toggle) 
+        # reset run state
+        st.session_state.timeline.clear()
+        st.session_state.watchdog_labels = []
+        st.session_state.last_watchdog_t = 0.0
+        st.session_state.last_face = {"has_face": False}
+        st.session_state.last_audio = {}
+        st.session_state.final_report_md = ""
+        st.session_state.report_requested = False
+        st.session_state.report_generated = False
 
-    pause_label = "▶ Resume" if st.session_state.paused else "⏸ Pause" 
-    if col2.button(pause_label, width="stretch"): # only allow pause if running 
-        if st.session_state.running: 
-            st.session_state.paused = not st.session_state.paused 
-    #STOP 
-    if col3.button("⏹ Stop", width="stretch"): 
-       st.session_state.running = False
-       st.session_state.analysis_running = False
-       st.session_state.stop_event.set()
-       st.session_state.report_requested = True
-       st.session_state.paused = False 
+        # live-specific reset
+        st.session_state.live_transcript = []
+        st.session_state.asr_thread_started = False
+
+    # PAUSE/RESUME toggle
+    pause_label = "▶ Resume" if st.session_state.paused else "⏸ Pause"
+    if col2.button(
+        pause_label,
+        use_container_width=True,
+        disabled=not st.session_state.running,
+    ):
+        st.session_state.paused = not st.session_state.paused
+
+    # STOP
+    if col3.button(
+        "⏹ Stop",
+        use_container_width=True,
+        disabled=not st.session_state.running,
+    ):
+        st.session_state.running = False
+        st.session_state.analysis_running = False
+        st.session_state.stop_event.set()
+        st.session_state.report_requested = True
+        st.session_state.paused = False
+        st.session_state.asr_thread_started = False
+
+
         
 # Layout placeholders
 left = st.empty()
@@ -331,39 +448,137 @@ if not st.session_state.running:
     else:
         st.info("Click Start to begin.")
     st.stop()
+# ----------------------------
+# Ensure Live ASR + Live transcript state exists
+# ----------------------------
+if "live_transcript" not in st.session_state:
+    st.session_state.live_transcript = []
 
-# ----------------------------
-# Run analyzers
-# ----------------------------
+if "asr_thread_started" not in st.session_state:
+    st.session_state.asr_thread_started = False
+
+# Create ASR model once (for live mode)
+if "live_asr" not in st.session_state:
+    from employment_ai_traits.asr_fw import FasterWhisperASR
+    st.session_state.live_asr = FasterWhisperASR(model_size=whisper_model, device=device)
+
 cfg_audio = RollingConfig(window_seconds=float(window_seconds), hop_seconds=float(hop_seconds))
 
+
+# ============================================================
+# LIVE MODE
+# ============================================================
 if mode == "Live (Webcam + Mic)":
+    from streamlit_webrtc import webrtc_streamer, WebRtcMode
+
+    # refresh UI at hop_seconds cadence
+    st_autorefresh(interval=int(float(hop_seconds) * 1000), key="live_refresh")
+
     webrtc_ctx = webrtc_streamer(
         key="live-av",
         mode=WebRtcMode.SENDRECV,
+        rtc_configuration=RTC_CONFIGURATION,
         media_stream_constraints={"video": True, "audio": True},
         video_processor_factory=UserCamProcessor,
+        audio_processor_factory=MicAudioProcessor,
         async_processing=True,
     )
 
-    # trigger rerun so UI keeps pulling latest frames
-    st_autorefresh(interval=1000, key="live_refresh")  # 200 ms
-
+    # WebRTC access gate
     if not webrtc_ctx.state.playing:
         st.info("Click Start in the WebRTC component to allow camera/mic access.")
-    else:
-        frame_bgr = (
-            webrtc_ctx.video_processor.get_latest()
-            if webrtc_ctx.video_processor
-            else None
+        st.stop()
+
+    # Your app Start gate
+    if st.session_state.stop_event.is_set() or not st.session_state.running:
+        st.info("Press ▶ Start to begin analysis.")
+        st.stop()
+
+    # Build analyzers once (store in session_state like upload mode)
+    if "face_live" not in st.session_state:
+        cfg_face = FaceRollingConfig(
+            window_seconds=float(window_seconds),
+            hop_seconds=float(hop_seconds),
         )
+        # source=None → external frames
+        st.session_state.face_live = FaceRollingAnalyzer(cfg=cfg_face, source=None)
 
-        if frame_bgr is None:
-            st.warning("Waiting for camera frames...")
-        else:
-            cam_box.image(frame_bgr, channels="BGR")
-            # run face inference here, update your UI, etc.
+    if "live_asr" not in st.session_state:
+        st.session_state.live_asr = FasterWhisperASR(model_size=whisper_model, device=device)
 
+    if "audio_live" not in st.session_state:
+        # lightweight live audio analyzer using your FasterWhisperASR
+        st.session_state.audio_buf = np.zeros(0, dtype=np.float32)
+
+    # Pause gate
+    if st.session_state.paused:
+        st.info("Paused.")
+        st.stop()
+
+    # ---- frame ----
+    frame_bgr = webrtc_ctx.video_processor.get_latest() if webrtc_ctx.video_processor else None
+    if frame_bgr is None:
+        st.warning("Waiting for camera frames...")
+        st.stop()
+
+    # ---- audio (mic -> ASR) produce aout like upload mode ----
+    aout = None
+    if compute_asr and webrtc_ctx.audio_processor:
+        x, sr = webrtc_ctx.audio_processor.pop_audio()
+        if x is not None and sr is not None:
+            if sr != 16000:
+                x = resample_poly(x, 16000, sr)
+            # rolling window buffer
+            st.session_state.audio_buf = np.concatenate([st.session_state.audio_buf, x])
+            max_len = int(float(window_seconds) * 16000)
+            if st.session_state.audio_buf.size > max_len:
+                st.session_state.audio_buf = st.session_state.audio_buf[-max_len:]
+
+            # transcribe when enough data
+            if st.session_state.audio_buf.size > int(0.5 * 16000):
+                text = st.session_state.live_asr.transcribe_array(st.session_state.audio_buf, sr=16000)
+                aout = {"transcript": text, "asr_conf": 0.0}
+
+    # ---- face/emotion (same dict structure as upload mode) ----
+    last_face = st.session_state.face_live.process_frame(frame_bgr)
+
+    ts = pd.Timestamp.now().strftime("%H:%M:%S")
+
+    # Timeline like upload mode
+    if aout:
+        transcript = (aout.get("transcript") or "").strip()
+        push_timeline(ts, transcript)
+        st.session_state.last_audio = aout
+    else:
+        st.session_state.last_audio = {}
+
+    st.session_state.last_face = last_face
+
+    # fuse + render like upload mode
+    fused = fuse(aout or {}, last_face)
+    render_ui(aout or {}, last_face, fused)
+
+    # watchdog like upload mode
+    now = time.time()
+    if now - st.session_state.last_watchdog_t >= 10:
+        st.session_state.last_watchdog_t = now
+        snapshot = {
+            "t": ts,
+            "mode": "live",
+            "audio": {"asr_conf": float((aout or {}).get("asr_conf", 0.0)) if aout else None},
+            "video": {
+                "has_face": bool(last_face.get("has_face", False)),
+                "face_frames": int(last_face.get("face_frames", 0) or 0),
+                "top_emotion_conf": float(last_face.get("face_confidence", 0.0) or 0.0),
+            },
+        }
+        st.session_state.watchdog_labels = cached_watchdog(json.dumps(snapshot, sort_keys=True))
+
+
+
+# ============================================================
+# FILE / UPLOAD MODE (keep your current logic)
+# ============================================================
 else:
     if uploaded is None:
         st.warning("Upload a video file first.")
@@ -436,7 +651,15 @@ else:
     audio_iter = audio.run() if (has_audio and audio) else [None]
 
     for aout in audio_iter:
-        if not st.session_state.running:
+        # STOP / RUN gate
+        if st.session_state.stop_event.is_set() or not st.session_state.running:
+            break
+
+        # PAUSE gate
+        while st.session_state.paused and not st.session_state.stop_event.is_set():
+            time.sleep(0.1)
+
+        if st.session_state.stop_event.is_set() or not st.session_state.running:
             break
 
         last_face = face.get_latest()
@@ -452,16 +675,10 @@ else:
 
         st.session_state.last_face = last_face
 
-        # Pause handling (unchanged)
-        while st.session_state.paused:
-            time.sleep(0.1)
-            if st.session_state.stop_event.is_set() or not st.session_state.analysis_running:
-                break
-
         fused = fuse(aout or {}, last_face)
         render_ui(aout or {}, last_face, fused)
 
-        # Watchdog: guard audio fields when no audio
+        # Watchdog
         now = time.time()
         if now - st.session_state.last_watchdog_t >= 10:
             st.session_state.last_watchdog_t = now
@@ -492,6 +709,3 @@ else:
             os.remove(tmp_wav.name)
     except Exception:
         pass
-
-
-

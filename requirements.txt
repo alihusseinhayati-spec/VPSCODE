@@ -1,22 +1,33 @@
-python -m venv .venv
-source .venv/bin/activate
+# Core UI
+streamlit>=1.31
+streamlit-webrtc
+streamlit-autorefresh
 
-pip install -r requirements.txt  # if you already have one
-pip freeze > requirements.txt
-
+# Data / math
 numpy
 pandas
 scipy
 
-streamlit
-streamlit-webrtc
-streamlit-autorefresh
-
-av
-opencv-python
-sounddevice
+# Audio
 soundfile
+sounddevice
 
+# Video / AV
+opencv-python
+av
+
+# ML
 tensorflow
 
+# ASR
+openai-whisper
+torch
+torchaudio
+faster-whisper
+
+# Vision utilities
+mediapipe
+
+# Utilities
+tqdm
 requests

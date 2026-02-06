@@ -43,6 +43,7 @@ class FaceRollingAnalyzer:
         )
 
         #self.cap = cv2.VideoCapture(source)
+        #self.cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
         self.cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -58,8 +59,11 @@ class FaceRollingAnalyzer:
         self._latest_frame_jpg = None
 
     def start(self):
+        if self.cap is None:
+            return  # external frame mode
         if not self._thread.is_alive():
             self._thread.start()
+
 
 
     def stop(self):
@@ -67,9 +71,11 @@ class FaceRollingAnalyzer:
         if self._thread.is_alive():
             self._thread.join(timeout=1.0)
         try:
-            self.cap.release()
+            if self.cap is not None:
+                self.cap.release()
         except Exception:
             pass
+
 
     def get_latest(self) -> dict:
         with self._lock:
@@ -208,3 +214,43 @@ class FaceRollingAnalyzer:
     def get_latest_frame_jpg(self):
         with self._lock:
             return self._latest_frame_jpg
+    def process_frame(self, frame_bgr: np.ndarray) -> dict:
+        """
+        Feed one external BGR frame (e.g., from streamlit-webrtc).
+        Updates rolling buffer + emits aggregated output on hop cadence.
+        Returns current latest_out dict.
+        """
+        if frame_bgr is None:
+            return self.get_latest()
+
+        # Optional preview jpg (same as _loop)
+        with self._lock:
+            latest = dict(self._latest_out)
+
+        preview = self._draw_overlay(frame_bgr, latest)
+        h, w = preview.shape[:2]
+        target_w = 640
+        scale = target_w / max(1, w)
+        preview = cv2.resize(preview, (target_w, int(h * scale)))
+
+        ok, jpg = cv2.imencode(".jpg", preview)
+        if ok:
+            with self._lock:
+                self._latest_frame_jpg = jpg.tobytes()
+
+        # Predict + buffer
+        probs = self._predict_frame(frame_bgr)
+        if probs is not None:
+            with self._lock:
+                self._buf.append((time.time(), probs))
+                self._trim()
+
+        # Emit aggregated output at hop cadence
+        if time.time() - self._last_emit >= float(self.cfg.hop_seconds):
+            self._last_emit = time.time()
+            out = self._aggregate()
+            out["timestamp"] = time.time()
+            with self._lock:
+                self._latest_out = out
+
+        return self.get_latest()
