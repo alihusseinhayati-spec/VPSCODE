@@ -114,7 +114,8 @@ class UserCamProcessor:
 
     def get_latest(self):
         with self._lock:
-            return None if self._latest is None else self._latest.copy()
+            return self.latest
+            #return None if self._latest is None else self._latest.copy()
 
 
 class MicAudioProcessor:
@@ -311,7 +312,7 @@ with st.sidebar:
     window_seconds = st.slider("Window (seconds)", 1, 20, 10)
 
     # Allow 0.5s for live
-    hop_seconds = st.slider("Update every (seconds)", 0.5, 10.0, 1.0, step=0.5)
+    hop_seconds = st.slider("Update every (seconds)", 0.5, 20.0, 1.0, step=0.5)
 
     whisper_model = st.selectbox("Whisper model", ["tiny", "base", "small"], index=0)
     device = st.selectbox("Device", ["cpu"], index=0)
@@ -499,11 +500,23 @@ cfg_audio = RollingConfig(window_seconds=float(window_seconds), hop_seconds=floa
 # LIVE MODE
 # ============================================================
 if mode == "Live (Webcam + Mic)":
-    from streamlit_webrtc import webrtc_streamer, WebRtcMode
-
-    # refresh UI at hop_seconds cadence
+   # refresh UI at hop_seconds cadence
     st_autorefresh(interval=int(float(hop_seconds) * 1000), key="live_refresh")
 
+    # webrtc_ctx = webrtc_streamer(
+    #     key="live-av",
+    #     mode=WebRtcMode.SENDRECV,
+    #     rtc_configuration=RTC_CONFIGURATION,
+    #     media_stream_constraints={"video": True, "audio": True},
+    #     video_processor_factory=UserCamProcessor,
+    #     audio_processor_factory=MicAudioProcessor,
+    #     async_processing=True,
+    # )
+
+    # # WebRTC access gate
+    # if not webrtc_ctx.state.playing:
+    #     st.info("Click Start in the WebRTC component to allow camera/mic access.")
+    #     st.stop()
     webrtc_ctx = webrtc_streamer(
         key="live-av",
         mode=WebRtcMode.SENDRECV,
@@ -514,95 +527,102 @@ if mode == "Live (Webcam + Mic)":
         async_processing=True,
     )
 
-    # WebRTC access gate
     if not webrtc_ctx.state.playing:
-        st.info("Click Start in the WebRTC component to allow camera/mic access.")
+        st.info("Click ▶ Start to enable camera & microphone")
         st.stop()
 
-    # Your app Start gate
-    if st.session_state.stop_event.is_set() or not st.session_state.running:
-        st.info("Press ▶ Start to begin analysis.")
-        st.stop()
+        # Your app Start gate
+        if st.session_state.stop_event.is_set() or not st.session_state.running:
+            st.info("Press ▶ Start to begin analysis.")
+            st.stop()
 
-    # Build analyzers once (store in session_state like upload mode)
-    if "face_live" not in st.session_state:
-        cfg_face = FaceRollingConfig(
-            window_seconds=float(window_seconds),
-            hop_seconds=float(hop_seconds),
-        )
-        # source=None → external frames
-        st.session_state.face_live = FaceRollingAnalyzer(cfg=cfg_face, source=None)
+        # Build analyzers once (store in session_state like upload mode)
+        if "face_live" not in st.session_state:
+            cfg_face = FaceRollingConfig(
+                window_seconds=float(window_seconds),
+                hop_seconds=float(hop_seconds),
+            )
+            # source=None → external frames
+            st.session_state.face_live = FaceRollingAnalyzer(cfg=cfg_face, source=None)
 
-    if "live_asr" not in st.session_state:
-        st.session_state.live_asr = FasterWhisperASR(model_size=whisper_model, device=device)
+        if "live_asr" not in st.session_state:
+            st.session_state.live_asr = FasterWhisperASR(model_size=whisper_model, device=device)
 
-    if "audio_live" not in st.session_state:
-        # lightweight live audio analyzer using your FasterWhisperASR
-        st.session_state.audio_buf = np.zeros(0, dtype=np.float32)
+        if "audio_live" not in st.session_state:
+            # lightweight live audio analyzer using your FasterWhisperASR
+            st.session_state.audio_buf = np.zeros(0, dtype=np.float32)
 
-    # Pause gate
-    if st.session_state.paused:
-        st.info("Paused.")
-        st.stop()
+        # Pause gate
+        if st.session_state.paused:
+            st.info("Paused.")
+            st.stop()
 
-    # ---- frame ----
-    frame_bgr = webrtc_ctx.video_processor.get_latest() if webrtc_ctx.video_processor else None
-    if frame_bgr is None:
-        st.warning("Waiting for camera frames...")
-        st.stop()
+        # ---- frame ----
+        
+        if webrtc_ctx.video_processor: 
+            frame_bgr = webrtc_ctx.video_processor.get_latest() 
+        else:
+            frame_bgr=None
+        if frame_bgr is None:
+            st.warning("Waiting for camera frames...")
+            st.stop()
 
-    # ---- audio (mic -> ASR) produce aout like upload mode ----
-    aout = None
-    if compute_asr and webrtc_ctx.audio_processor:
-        x, sr = webrtc_ctx.audio_processor.pop_audio()
-        if x is not None and sr is not None:
-            if sr != 16000:
-                x = resample_poly(x, 16000, sr)
-            # rolling window buffer
-            st.session_state.audio_buf = np.concatenate([st.session_state.audio_buf, x])
-            max_len = int(float(window_seconds) * 16000)
-            if st.session_state.audio_buf.size > max_len:
-                st.session_state.audio_buf = st.session_state.audio_buf[-max_len:]
+        # ---- audio (mic -> ASR) produce aout like upload mode ----
+        aout = None
+        # if compute_asr and webrtc_ctx.audio_processor:
+        #     x, sr = webrtc_ctx.audio_processor.pop_audio()
+        #     if x is not None and sr is not None:
+        if webrtc_ctx.audio_processor:
+            result = webrtc_ctx.audio_processor.pop_audio()
+            if result:
+                x, sr = result
+                if sr != 16000:
+                    x = resample_poly(x, 16000, sr)
+                # rolling window buffer
+                st.session_state.audio_buf = np.concatenate([st.session_state.audio_buf, x])
+                max_len = int(float(window_seconds) * 16000)
+                if st.session_state.audio_buf.size > max_len:
+                    st.session_state.audio_buf = st.session_state.audio_buf[-max_len:]
 
-            # transcribe when enough data
-            if st.session_state.audio_buf.size > int(0.5 * 16000):
-                text = st.session_state.live_asr.transcribe_array(st.session_state.audio_buf, sr=16000)
-                aout = {"transcript": text, "asr_conf": 0.0}
+                # transcribe when enough data
+                if st.session_state.audio_buf.size > int(0.5 * 16000):
+                    text = st.session_state.live_asr.transcribe_array(st.session_state.audio_buf, sr=16000)
+                    aout = {"transcript": text, "asr_conf": 0.0}
 
-    # ---- face/emotion (same dict structure as upload mode) ----
-    last_face = st.session_state.face_live.process_frame(frame_bgr)
+        # ---- face/emotion (same dict structure as upload mode) ----
+        last_face = st.session_state.face_live.process_frame(frame_bgr)
 
-    ts = pd.Timestamp.now().strftime("%H:%M:%S")
+        ts = pd.Timestamp.now().strftime("%H:%M:%S")
 
-    # Timeline like upload mode
-    if aout:
-        transcript = (aout.get("transcript") or "").strip()
-        push_timeline(ts, transcript)
-        st.session_state.last_audio = aout
-    else:
-        st.session_state.last_audio = {}
+        # Timeline like upload mode
+        if aout:
+            transcript = (aout.get("transcript") or "").strip()
+            push_timeline(ts, transcript)
+            st.session_state.last_audio = aout
+        else:
+            st.session_state.last_audio = {}
 
-    st.session_state.last_face = last_face
+        st.session_state.last_face = last_face
 
-    # fuse + render like upload mode
-    fused = fuse(aout or {}, last_face)
-    render_ui(aout or {}, last_face, fused)
+        # fuse + render like upload mode
+        fused = fuse(aout or {}, last_face)
+        render_ui(aout or {}, last_face, fused)
 
-    # watchdog like upload mode
-    now = time.time()
-    if now - st.session_state.last_watchdog_t >= 10:
-        st.session_state.last_watchdog_t = now
-        snapshot = {
-            "t": ts,
-            "mode": "live",
-            "audio": {"asr_conf": float((aout or {}).get("asr_conf", 0.0)) if aout else None},
-            "video": {
-                "has_face": bool(last_face.get("has_face", False)),
-                "face_frames": int(last_face.get("face_frames", 0) or 0),
-                "top_emotion_conf": float(last_face.get("face_confidence", 0.0) or 0.0),
-            },
-        }
-        st.session_state.watchdog_labels = cached_watchdog(json.dumps(snapshot, sort_keys=True))
+        # watchdog like upload mode
+        now = time.time()
+        if now - st.session_state.last_watchdog_t >= 10:
+            st.session_state.last_watchdog_t = now
+            snapshot = {
+                "t": ts,
+                "mode": "live",
+                "audio": {"asr_conf": float((aout or {}).get("asr_conf", 0.0)) if aout else None},
+                "video": {
+                    "has_face": bool(last_face.get("has_face", False)),
+                    "face_frames": int(last_face.get("face_frames", 0) or 0),
+                    "top_emotion_conf": float(last_face.get("face_confidence", 0.0) or 0.0),
+                },
+            }
+            st.session_state.watchdog_labels = cached_watchdog(json.dumps(snapshot, sort_keys=True))
 
 
 

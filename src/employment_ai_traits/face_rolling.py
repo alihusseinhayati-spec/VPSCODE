@@ -33,8 +33,10 @@ class FaceRollingAnalyzer:
 
         root = Path(__file__).resolve().parents[2]
         face_assets = root / "assets" / "face"
+        #import tensorflow as tf
+        #self.model = tf.keras.models.load_model(str(face_assets / "emotion_model.keras"), compile=False)
 
-        self.model = load_model(str(face_assets / "emotion_model.h5"))
+        # self.model = load_model(str(face_assets / "emotion_model.h5"))
         self.labels = ['Angry', 'Disgust', 'Fear', 'Happy', 'Sad', 'Surprise', 'Neutral']
 
         self.net = cv2.dnn.readNetFromCaffe(

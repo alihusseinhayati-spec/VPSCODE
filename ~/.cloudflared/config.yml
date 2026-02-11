@@ -1,11 +1,7 @@
 tunnel: interview-app
-credentials-file: C:\Users\alihu\.cloudflared\interview-app.json
+credentials-file: /etc/cloudflared/interview-app.json
 
 ingress:
-  - hostname: https://app.ai-interview.uk
-    service: http://localhost:8501
-    originRequest:
-      noTLSVerify: true
-      connectTimeout: 30s
-      tcpKeepAlive: 30s
+  - hostname: app.ai-interview.uk
+    service: http://127.0.0.1:8501
   - service: http_status:404

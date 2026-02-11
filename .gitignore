@@ -25,4 +25,17 @@ cloudflared*
 # OS/editor
 .vscode/
 .DS_Store
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.streamlit/
+*.log
+
+# temp outputs
+*.wav
+*.mp4
+
+# secrets
+.env
 
