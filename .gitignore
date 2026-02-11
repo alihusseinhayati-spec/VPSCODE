@@ -1,41 +1,49 @@
 # Python
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 *.pyd
+*.so
+*.egg
+*.egg-info/
 
-# Virtual envs
+# Virtual environments
 .venv/
 venv/
 ENV/
 env/
 
 # Build / packaging
-*.egg-info/
-dist/
 build/
+dist/
 
-# Streamlit secrets
+# Testing / coverage
+.pytest_cache/
+.mypy_cache/
+.coverage
+coverage/
+htmlcov/
+
+# Streamlit
 .streamlit/secrets.toml
+.streamlit/*.json
+
+# Environment variables
+.env
+
+# Logs
+*.log
+
+# Media outputs
+*.wav
+*.mp4
+
+# Data (if runtime generated)
+data/
 
 # Binaries / downloads
 cloudflared*
 *.bin
 
-# OS/editor
+# OS / Editor
 .vscode/
 .DS_Store
-.venv/
-__pycache__/
-*.pyc
-.DS_Store
-.streamlit/
-*.log
-
-# temp outputs
-*.wav
-*.mp4
-
-# secrets
-.env
-
